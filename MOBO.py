@@ -101,7 +101,7 @@ class MOBOConfig:
 
     # Core run settings
     evaluation_method: str = 'MANUAL'
-    aq: str = 'BATCH_UCB'
+    aq: str = 'qLogEHVI' # or 'BATCH_UCB'
     penalise: bool = True
     weighting: bool = False
     weight: list = None
@@ -1002,9 +1002,6 @@ def run_mobo(
 
 
 def run_mobo_from_config(config_path, n_runs=1):
-    """
-    Backward-compatible file-based entrypoint.
-    """
     cfg, inputs, objectives, constraints, penalties = load_txt_config(config_path)
 
     if getattr(cfg, "working_dir", None):
