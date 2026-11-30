@@ -8,7 +8,7 @@ What the current code does
 The current implementation supports:
 - Multi-objective Bayesian optimisation using one independent Gaussian Process (GP) per objective
 - Feasibility-first Pareto-front handling for constrained problems
-- Batch Upper Confidence Bound (BATCH_UCB) candidate selection with a greedy diversity penalty
+- Batch Upper Confidence Bound (BATCH_UCB) or qLogEHVI candidate selection with a greedy diversity penalty
 - Manual operator-driven evaluation or automated Python goal-function evaluation
 - Optional per-objective measurement-error handling
 - Optional soft penalisation of predicted constraint violation during acquisition
@@ -53,9 +53,7 @@ The code only normalises a constraint by `scale` if the constraint dictionary co
 
 Acquisition and penalties
 --------------------------
-For each candidate point, each objective GP predicts a mean and standard deviation. The code then forms the raw minimisation-style UCB score:
-
-    acq_raw(x) = sum_j [ mu_j(x) - beta * sigma_j(x) ]
+For each candidate point, each objective GP predicts a mean and standard deviation. The code then forms the raw minimisation-style acquisition score to select the next sample(s).
 
 If `weighting=True`, the per-objective terms are multiplied by the user-supplied `weight` vector before summation.
 
