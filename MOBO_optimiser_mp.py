@@ -606,7 +606,7 @@ class InitialSetup():
         self.error_pool = np.asarray(error_pool, dtype=float)
 
         n_err = self.error_pool.shape[1] if np.ndim(self.error_pool) > 1 else 1
-        n_con = self.constraint_value_pool.shape[1] if np.ndim(self.constraint_value_pool) > 1 else 0
+        n_con = self.constraint_value_pool.shape[0] if np.ndim(self.constraint_value_pool) > 1 else 0
         n_pen = self.penalty_raw_pool.shape[1] if np.ndim(self.penalty_raw_pool) > 1 else 0
         
 
@@ -1505,7 +1505,8 @@ class BatchOptimiser(Optimiser):
             X_new = filter_previously_sampled(self.experiment.input_repository, self.experiment.input_repository, tol=1e-6)
             X_new, UCB_values = acq.select_candidates(
                 gp_models=self.gp_models,
-                pareto_front=self.experiment.best_pareto_front,
+                pareto_front=(self.experiment.output_repository[np.asarray(self.experiment.constraint_repository).reshape(-1) <= 1e-12]
+                              if self.aq.upper() == "QLOGEHVI" else self.experiment.best_pareto_front),
                 input_bounds=self.input_bounds,
                 X_existing=self.experiment.input_repository,
                 n_candidates=self.batch_size,
@@ -1616,7 +1617,7 @@ class BatchOptimiser(Optimiser):
             pf_points = pd.concat([pf_input, pf_samples],axis=1)
             input_labels = list([str(o["name"]) for o in self.experiment.inputs_spec])
             output_labels = list([str(o["name"]) for o in self.experiment.objectives_spec])
-            total_labels=list(np.concat([input_labels, output_labels]))
+            total_labels=list(np.concatenate([input_labels, output_labels]))
             pf_points.columns=total_labels
             pf_points.to_csv('Current_pareto_front.csv')
             self._write_operator_csvs(iteration=i, pf_idx=pf_idx)
@@ -1824,10 +1825,124 @@ class BatchGreedyUCB(Acquisition):
         }
         return X_best, info
 
+class BatchLogEHVI(BatchGreedyUCB):
+    """Smoothed log Monte Carlo EHVI using independent fitted sklearn GPs."""
+
+    def __init__(self, reference_point, **kwargs):
+        super().__init__(**kwargs)
+        self.reference_point = np.asarray(reference_point, dtype=float)
+
+    @staticmethod
+    def _cells(front, ref):
+        # Disjoint boxes of the non-dominated region (minimisation).
+        front = front[np.all(np.isfinite(front), axis=1)]
+        front = front[np.all(front < ref, axis=1)]
+        if len(front):
+            front = front[NonDominatedSorting().do(front, only_non_dominated_front=True)]
+
+        def split(p, r):
+            if not len(p):
+                yield np.full(len(r), -np.inf), r.copy()
+            elif len(r) == 1:
+                yield np.array([-np.inf]), np.array([min(r[0], p[:, 0].min())])
+            else:
+                edges = np.r_[-np.inf, np.unique(p[:, 0]), r[0]]
+                for lo, hi in zip(edges[:-1], edges[1:]):
+                    for a, b in split(p[p[:, 0] <= lo, 1:], r[1:]):
+                        yield np.r_[lo, a], np.r_[hi, b]
+        boxes = list(split(front, ref))
+        return np.stack([b[0] for b in boxes]), np.stack([b[1] for b in boxes])
+
+    @staticmethod
+    def _log_positive(x, tau=1e-6):
+        # log(tau * softplus(x/tau)), including the far negative tail.
+        t = x / tau
+        out = t.copy()
+        mask = t > -35.0
+        out[mask] = np.log(np.logaddexp(0.0, t[mask]))
+        return np.log(tau) + out
+
+    def _scores(self, gp_models, X, pending, lower, upper, w, normals):
+        from scipy.special import logsumexp
+        from itertools import combinations
+        q = len(pending) + 1
+        scores = []
+        for start in range(0, len(X), 32):
+            chunk = X[start:start+32]
+            samples = np.empty((len(chunk), len(normals), q, len(gp_models)))
+            for j, gp in enumerate(gp_models):
+                if q == 1:
+                    mu, std = gp.predict(chunk, return_std=True)
+                    samples[:, :, 0, j] = (mu[:, None] + std[:, None] * normals[None, :, 0, j]) * w[j]
+                else:
+                    for k, x in enumerate(chunk):
+                        mu, cov = gp.predict(np.vstack((pending, x)), return_cov=True)
+                        eig, vec = np.linalg.eigh((cov + cov.T) * 0.5)
+                        root = vec @ np.diag(np.sqrt(np.maximum(eig, 0.0)))
+                        samples[k, :, :, j] = (mu + normals[:, :, j] @ root.T) * w[j]
+            # Inclusion-exclusion over subsets of the joint posterior draw.
+            # Smooth maximum for intersection of minimisation boxes, smooth
+            # positive part for their side lengths; all volume sums in log space.
+            totals = np.full((len(chunk), len(normals)), -np.inf)
+            for a, b in zip(lower, upper):
+                terms, signs = [], []
+                for size in range(1, q + 1):
+                    for subset in combinations(range(q), size):
+                        y = samples[:, :, subset, :]
+                        worst = y[:, :, 0, :] if size == 1 else 1e-3 * logsumexp(y / 1e-3, axis=2)
+                        # Clipping to the cell's lower boundary uses a hard min;
+                        # the positive part is smoothed to avoid zero EHVI tails.
+                        width = b - np.maximum(a, worst)
+                        terms.append(self._log_positive(width).sum(axis=-1))
+                        signs.append(1 if size % 2 else -1)
+                val, sign = logsumexp(np.stack(terms), b=np.asarray(signs)[:, None, None], axis=0, return_sign=True)
+                totals = np.logaddexp(totals, np.where(sign > 0, val, -np.inf))
+            scores.append(logsumexp(totals, axis=1) - np.log(len(normals)))
+        return np.concatenate(scores)
+
+    def select_candidates(self, gp_models, pareto_front, input_bounds, X_existing, n_candidates=None, **kwargs):
+        if n_candidates is None:
+            n_candidates = self.batch_size
+        sampler = Sobol(d=len(input_bounds), scramble=True, seed=int(self.rng.integers(1_000_000)))
+        bounds = np.asarray(input_bounds, dtype=float)
+        X_candidates = bounds[:, 0] + (bounds[:, 1] - bounds[:, 0]) * sampler.random(self.n_samples)
+        X_candidates = filter_previously_sampled(X_candidates, X_existing, tol=1e-6)
+        if len(X_candidates) < n_candidates:
+            raise ValueError("Not enough unsampled candidates.")
+        weights = kwargs.get("weights")
+        w = np.ones(len(gp_models)) if weights is None else np.asarray(weights, dtype=float).reshape(-1)
+        if w.size != len(gp_models) or np.any(w <= 0) or not np.all(np.isfinite(w)):
+            raise ValueError("qLogEHVI requires one finite positive weight per objective.")
+        lower, upper = self._cells(np.asarray(pareto_front).reshape(-1, len(w)) * w, self.reference_point * w)
+        cv_gp = kwargs.get("cv_gp")
+        alpha = float(kwargs.get("constraint_penalty_alpha", 0.0) or 0.0)
+        feasible_tol = float(kwargs.get("feasible_tol", 0.0) or 0.0)
+        log_penalty = np.zeros(len(X_candidates))
+        if cv_gp is not None and alpha > 0:
+            log_penalty = alpha * np.maximum(0.0, np.asarray(cv_gp.predict(X_candidates)).reshape(-1) - feasible_tol)
+        chosen_idx = []
+        for _ in range(int(n_candidates)):
+            q = len(chosen_idx) + 1
+            u = Sobol(d=q * len(w), scramble=True, seed=0).random_base2(7)
+            normals = norm.ppf(np.clip(u, 1e-15, 1 - 1e-15)).reshape(-1, q, len(w))
+            scores = self._scores(gp_models, X_candidates, X_candidates[chosen_idx], lower, upper, w, normals)
+            penalised = scores - log_penalty
+            if not chosen_idx:
+                info = {"X_candidates": X_candidates, "acq_raw": scores.copy(),
+                        "penalty_factor": np.exp(log_penalty), "acq_penalised": penalised.copy()}
+            penalised[chosen_idx] = -np.inf
+            if not np.any(np.isfinite(penalised)):
+                raise ValueError("qLogEHVI returned no finite candidate scores.")
+            chosen_idx.append(int(np.nanargmax(penalised)))
+        return X_candidates[chosen_idx], info
+
 class AcquisitionFactory:
     @staticmethod
     def create(name: str, **kwargs) -> Acquisition:
         name = name.upper()
+        if name == "QLOGEHVI":
+            allowed = {k: kwargs[k] for k in ["reference_point", "batch_size", "n_samples", "random_seed", "length_scale"] if k in kwargs}
+            return BatchLogEHVI(**allowed)
         if name == "BATCH_UCB":
             allowed = {k: kwargs[k] for k in ["beta","batch_size","n_samples","random_seed","length_scale"] if k in kwargs}
             return BatchGreedyUCB(**allowed)
@@ -2295,7 +2410,7 @@ class MOBOPlotter:
         CV = np.asarray(CV, dtype=float)
     
         if ax is None:
-            fig, ax = plt.subplots(figsize=(6, 5))
+            fig, ax = plt.subplots(num=0,figsize=(6, 5))
     
         # Convert to PHYSICAL values for plotting only (undo sign flip for "max")
         Y_plot = Y.copy()
@@ -2954,7 +3069,7 @@ class MOBOPlotter:
         plt.close(fig)
 
     def plot_hypervolume_evolution(self, HV, eval_method, save_prefix, i, save_name):
-        plt.figure(figsize=(8, 6))
+        plt.figure(num=1,figsize=(8, 6))
         HV = np.array(HV).flatten()
         plt.plot(range(len(HV)), HV, '-o', markersize=3, label="Hypervolume")
         plt.xlabel("Iteration")
