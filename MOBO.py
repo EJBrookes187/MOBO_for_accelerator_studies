@@ -101,7 +101,7 @@ class MOBOConfig:
 
     # Core run settings
     evaluation_method: str = 'MANUAL'
-    aq: str = 'qLogEHVI' # or 'BATCH_UCB'
+    aq: str = 'qLogEHVI'
     penalise: bool = True
     weighting: bool = False
     weight: list = None
@@ -142,6 +142,8 @@ class MOBOConfig:
 
     # Plotting
     plot_acquisition: bool = False
+    live_plots: bool = False
+    run_output_dir: str = ""
 
     # GP hyperparameter optimisation controls
     auto_length_scales: bool = True
@@ -328,6 +330,7 @@ def load_txt_config(path):
 
     cfg = MOBOConfig(
         evaluation_method=str(get_general("evaluation_method", "Manual")),
+        live_plots=as_bool(get_general("live_plots", False)),
         weighting=as_bool(get_general("weighting", False)),
         weight=as_list_floats(get_general("weight", None), default=[1.0] * len(objective_names)),
         iterations=as_int(get_general("iterations", 10)),
@@ -406,6 +409,7 @@ def build_mobo_config(
     working_dir=None,
     outputs_dirname="Outputs",
     benchmarks_dirname="Benchmarks",
+    live_plots=False,
 ):
     """
     Build MOBOConfig + validated inputs/objectives/constraints from Python arguments
@@ -465,6 +469,7 @@ def build_mobo_config(
 
     cfg = MOBOConfig(
         evaluation_method=str(evaluation_method),
+        live_plots=bool(live_plots),
         weighting=bool(weighting),
         weight=list(weight),
         iterations=int(iterations),
@@ -518,8 +523,13 @@ class MOBOExperiment:
         self.constraints_spec = constraints
         self.logger = logging.getLogger("MOBO_outputs")
         self.plotter = plotter or MOBOPlotter()
-        self.timestamp = datetime.now().strftime("%Y%m%d")
-        self.save_prefix = f"{self.timestamp}_{self.config.save_name}"
+        self.timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        self.save_prefix = self.config.save_name
+        if self.config.resume and not self.config.save_name[:8].isdigit():
+            self.save_prefix = f"{datetime.now():%Y%m%d}_{self.config.save_name}"
+        self.config.run_output_dir = str(Path(self.config.working_dir) / self.config.outputs_dirname / self.save_prefix)
+        Path(self.config.run_output_dir).mkdir(parents=True, exist_ok=True)
+        self.plotter.config = self.config
         self.multiprocess_bool=self.config.multiprocess_bool
 
         self.objective_names = [o["name"] for o in self.objectives]
@@ -536,6 +546,7 @@ class MOBOExperiment:
             goal_function_name=self.config.goal_function_name,
             goal_function_kwargs=config.goal_function_kwargs,
             default_objective_error=self.config.default_objective_error,
+            multiprocess_bool=self.config.multiprocess_bool,
         )
 
         self.input_repository = None
@@ -576,7 +587,7 @@ class MOBOExperiment:
         setup = InitialSetup(
             self,
             csv_path=self.config.training_csv_path,
-            input_columns=self.input_cols,
+            input_columns=self.input_columns,
             all_labels=self.all_labels,
             objective_names=self.config.objectives,
             evaluator=self.evaluator,
@@ -601,6 +612,15 @@ class MOBOExperiment:
         self.output_labels = self.output_cols
 
     def run(self):
+        # The GUI runs separately; always shut it down when this run exits.
+        self.plotter.start_live_view(self.config)
+        try:
+            return self._run()
+        finally:
+            self.plotter.stop_live_view()
+
+    def _run(self):
+        self.save_metadata(Path(self.config.run_output_dir))
         self.setup()
 
         optimiser = BatchOptimiser(self)
@@ -622,13 +642,14 @@ class MOBOExperiment:
         experiment_dir.mkdir(exist_ok=True)
 
         self.plotter.plot_hypervolume_evolution(
-            metrics_repo['Hypervolume'], self.config.evaluation_method, experiment_dir, self.config.iterations, self.config.save_name
+            metrics_repo.get('Hypervolume', []), self.config.evaluation_method, experiment_dir, self.config.iterations, self.config.save_name
         )
 
-        pf, pf_idx = compute_pareto_front_constrained(Y, self.constraint_repository)
+        pf, pf_idx = compute_pareto_front_constrained(self.output_repository, self.constraint_repository)
 
+        signs = np.array([-1.0 if o['direction'] == 'max' else 1.0 for o in self.objectives_spec])
         self.plotter.plot_pareto_comparison(
-            pf, self.best_pareto_front, self.init_pareto_front,
+            pf * signs, self.best_pareto_front * signs, self.init_pareto_front * signs,
             self.config.output_indices, self.all_labels,
             self.config.evaluation_method, experiment_dir, self.config.save_name
         )
@@ -754,7 +775,7 @@ class MOBOExperiment:
         Y=np.asarray(Y).T
         CV=(df['constraint_value_used'].values)
 
-        pf, pf_idx = compute_pareto_front_constrained(Y, CV)
+        pf, pf_idx = compute_pareto_front_constrained(self.output_repository, CV)
         raw_pf = df[df.index.isin(pf_idx)]
 
         raw_pf.to_csv(f"{prefix}/_raw_repository_pareto.csv", header=True)
@@ -820,7 +841,14 @@ def benchmark_single_config(cfg, inputs, objectives, constraints, penalties, n_r
         )
 
     Path(output_dir).mkdir(exist_ok=True)
-    timestamp = datetime.now().strftime("%Y%m%d")
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    # A launcher may already supply a start-time prefix (for its machine snapshot).
+    import re
+    if not cfg.resume and not re.match(r"^\d{8}_\d{6}_\d{6}_", cfg.save_name):
+        cfg.save_name = f"{timestamp}_{cfg.save_name}"
+    new_checkpoint = Path(cfg.working_dir) / cfg.benchmarks_dirname / f"{cfg.save_name}_benchmark.pkl"
+    if not cfg.resume or new_checkpoint.exists():
+        checkpoint_file = str(new_checkpoint)
 
     start_run = 0
     progress = {"completed_runs": 0}
@@ -945,6 +973,7 @@ def run_mobo(
     working_dir=None,
     outputs_dirname="Outputs",
     benchmarks_dirname="Benchmarks",
+    live_plots=False,
 
     n_runs=1,
 ):
@@ -956,6 +985,7 @@ def run_mobo(
         objectives=objectives,
         constraints=constraints,
         penalties=penalties,
+        initial_samples=initial_samples,
         evaluation_method=evaluation_method,
         weighting=weighting,
         weight=weight,
@@ -978,6 +1008,7 @@ def run_mobo(
         working_dir=working_dir,
         outputs_dirname=outputs_dirname,
         benchmarks_dirname=benchmarks_dirname,
+        live_plots=live_plots,
     )
 
     if getattr(cfg, "working_dir", None):
@@ -1002,6 +1033,9 @@ def run_mobo(
 
 
 def run_mobo_from_config(config_path, n_runs=1):
+    """
+    Backward-compatible file-based entrypoint.
+    """
     cfg, inputs, objectives, constraints, penalties = load_txt_config(config_path)
 
     if getattr(cfg, "working_dir", None):

@@ -23,6 +23,7 @@ from scipy.stats import qmc
 import time
 import pandas as pd
 import subprocess
+import sys
 import json
 from datetime import datetime
 
@@ -31,7 +32,8 @@ def _get_working_dir(config):
     return Path(wd)
 
 def _get_outputs_dir(config):
-    return _get_working_dir(config) / str(getattr(config, 'outputs_dirname', 'Outputs'))
+    run_dir = getattr(config, "run_output_dir", None)
+    return Path(run_dir) if run_dir else _get_working_dir(config) / str(getattr(config, 'outputs_dirname', 'Outputs'))
 
 def _get_benchmarks_dir(config):
     return _get_working_dir(config) / str(getattr(config, 'benchmarks_dirname', 'Benchmarks'))
@@ -392,7 +394,7 @@ class InitialSetup():
         self.Eve = Eve
         self.experiment = experiment
         self.config = experiment.config
-        self.plotter = MOBOPlotter()
+        self.plotter = experiment.plotter
 
         # GP length-scale history (saved each iteration for post-analysis)
         self.gp_length_scales_history = []  # list of (n_obj, n_dim) arrays
@@ -506,6 +508,7 @@ class InitialSetup():
                 )
 
             # Store
+            self.raw_pool = np.asarray(Y_phys, dtype=float)
             self.input_pool = np.asarray(X, dtype=float)
             self.output_pool = np.asarray(Y, dtype=float)
             self.constraint_pool = np.asarray(CV, dtype=float)
@@ -771,6 +774,7 @@ class InitialSetup():
             if o["direction"] == "max":
                 Y[:, j] = -Y[:, j]
 
+        self.raw_pool = Y_phys.copy()
         self.input_pool = X
         self.output_pool = Y
         self.constraint_pool = CV
@@ -787,7 +791,7 @@ class InitialSetup():
         logger = logging.getLogger("InitialSetup")
         # self.load_and_clean()
 
-        if self.csv_path and Path(self.csv_path).exists():
+        if self.csv_path and Path(self.csv_path).is_file():
             logger.info(self.csv_path)
             self.load_and_clean()
             X_init = self.input_pool
@@ -822,7 +826,7 @@ class InitialSetup():
 
         else:
             logger.info('Initiating samples')
-            # self.load_and_clean()
+            self.load_and_clean()
             X_init, Y_init, CV_init, error_init, C_init, V_init, Pen_init, Pen_init_val = self.choose_initial_samples(no_of_init_samples, ensure_min_distance=ensure_min_distance)
 
             CV_init = self.constraint_pool
@@ -842,27 +846,12 @@ class InitialSetup():
         
         #print('c_init3: ',C_init)
         
-        self.experiment.Y_init=Y_init
+        self.experiment.Y_init=Y_init.copy()
 
         pf, pf_idx = compute_pareto_front_constrained(Y_init, CV_init)
 
         labels = [o["name"] for o in self.experiment.objectives_spec]
         directions = [o["direction"] for o in self.experiment.objectives_spec]
-
-        self.plotter.plot_pareto_front_colourmap(
-            Y_init=Y_init,
-            Y=Y_init,
-            pf_idx=pf_idx,
-            objective_labels=labels,
-            objective_directions=directions,
-            save_name=self.experiment.config.save_name,
-            CV=CV_init
-        )
-        if Y_init.shape[1] == 3:
-            self.plotter.plot_3obj_pareto_physical_axes(
-                Y_init, pf_idx, self.objective_names,
-                title=str(self.experiment.config.working_dir) + "/Outputs/_3D_initial_PF"
-            )
 
         self.experiment.raw_repository = np.asarray(self.output_pool, dtype=float)
         # Reference point
@@ -925,7 +914,7 @@ class InitialSetup():
         if hasattr(self, "raw_init"):
             self.experiment.raw_repository = np.asarray(self.raw_init, dtype=float)
         else:
-            self.experiment.raw_repository = np.asarray(Y_init, dtype=float)
+            self.experiment.raw_repository = np.asarray(self.raw_pool, dtype=float)
         self.experiment.constraint_repository = np.asarray(CV_init).reshape(-1)
         self.experiment.constraint_values_repository = np.asarray(C_init)
         self.experiment.constraint_violations_repository = np.asarray(V_init)
@@ -977,6 +966,72 @@ class Optimiser(ABC):
         
 
 
+def objective_target_mask(raw_objectives, constraint_violation, objectives_spec, feasible_tol=0.0):
+    """True for measured rows meeting every enabled target in physical units."""
+    targets = [(j, spec) for j, spec in enumerate(objectives_spec)
+               if spec.get("stop_target") is not None]
+    y = np.atleast_2d(np.asarray(raw_objectives, dtype=float))
+    if not targets:
+        return np.zeros(y.shape[0], dtype=bool)
+    cv = np.asarray(constraint_violation, dtype=float).reshape(-1)
+    mask = np.all(np.isfinite(y), axis=1) & np.isfinite(cv) & (cv <= feasible_tol)
+    for j, spec in targets:
+        target = float(spec["stop_target"])
+        if not np.isfinite(target):
+            raise ValueError("Objective stop_target must be finite")
+        if spec["direction"].lower() == "max":
+            mask &= y[:, j] >= target
+        elif spec["direction"].lower() == "min":
+            mask &= y[:, j] <= target
+        else:
+            raise ValueError("Invalid objective direction for stop_target")
+    return mask
+
+
+def confirm_objective_stop(raw_objectives, cv, specs, feasible_tol=0.0):
+    reached = objective_target_mask(raw_objectives, cv, specs, feasible_tol)
+    if not np.any(reached):
+        return False
+    print('Objective target reached:', np.asarray(raw_objectives)[np.flatnonzero(reached)[0]].tolist())
+    while True:
+        try:
+            answer = input('Terminate optimisation? [y/n]: ').strip().lower()
+        except EOFError:
+            print('No operator input available; stopping safely.')
+            return True
+        if answer in ('y', 'yes'):
+            return True
+        if answer in ('n', 'no'):
+            break
+    # Require at least one changed target, or explicitly disable target stopping.
+    active = [spec for spec in specs if spec.get('stop_target') is not None]
+    while True:
+        replacements = []
+        for spec in active:
+            while True:
+                try:
+                    answer = input(f"New target for {spec['name']} ({spec['direction']}, old={spec['stop_target']}; 'off' disables): ").strip()
+                except EOFError:
+                    return True
+                if answer.lower() == 'off':
+                    replacements.append(None)
+                    break
+                try:
+                    value = float(answer)
+                    if not np.isfinite(value) or ('rms' in spec['name'].lower() and value < 0):
+                        raise ValueError
+                    replacements.append(value)
+                    break
+                except ValueError:
+                    print('Enter a finite valid target or off.')
+        if any(value != spec['stop_target'] for spec, value in zip(active, replacements)):
+            for spec, value in zip(active, replacements):
+                spec['stop_target'] = value
+            print('Updated targets:', {spec['name']: spec.get('stop_target') for spec in specs})
+            return False
+        print('Please change at least one target or disable it.')
+
+
 class BatchOptimiser(Optimiser):
     def __init__(self, experiment):
         self.experiment = experiment
@@ -1006,7 +1061,7 @@ class BatchOptimiser(Optimiser):
         self.gp_models = self._build_gp_models()
         self.beta = 2.5
         self.logger = logging.getLogger("MOBO_outputs")
-        self.plotter = MOBOPlotter()
+        self.plotter = experiment.plotter
         n_pen = len(self.experiment.penalties or [])
         self.penalty_raw_repository = np.asarray(getattr(experiment, "penalty_raw_repository", np.empty((0, n_pen))), dtype=float)
         self.penalty_value_repository = np.asarray(getattr(experiment, "penalty_value_repository", np.empty((0, n_pen))), dtype=float)
@@ -1121,7 +1176,10 @@ class BatchOptimiser(Optimiser):
         return out
 
     def _objective_values_for_export(self, Y):
-        # print(Y)
+        # Raw measurements are retained in physical coordinates, unlike GP targets.
+        raw = np.asarray(self.experiment.raw_repository, dtype=float)
+        if raw.shape == np.asarray(Y).shape:
+            return raw.copy()
         Y_export = np.asarray(Y, dtype=float).copy()
         if Y_export.ndim == 1:
             Y_export = Y_export.reshape(-1, 1)
@@ -1376,6 +1434,8 @@ class BatchOptimiser(Optimiser):
                             # self.experiment.timestamp_repository = self.timestamp_repository
                         # print(self.experiment.timestamp_repository)
                         self.experiment.iteration_repository = iter_repo[keep_mask]
+                        if self.experiment.raw_repository is not None:
+                            self.experiment.raw_repository = np.asarray(self.experiment.raw_repository)[keep_mask]
 
                         # metrics history (if present)
                         # if isinstance(getattr(self, "HyperV", None), list):
@@ -1411,7 +1471,7 @@ class BatchOptimiser(Optimiser):
                 Spacing = self.Spacing
                 Count = self.Count
                 runtime_records = self.runtime_records
-            except:
+            except Exception:
                 print('Starting')
                 HV = self.HV
                 GD = self.GD
@@ -1435,7 +1495,13 @@ class BatchOptimiser(Optimiser):
             self.runtime_records = []
             start_iter =0
 
-        for i in range(start_iter, self.experiment.config.iterations):
+        goal_kwargs_json = json.dumps(self.experiment.config.goal_function_kwargs, sort_keys=True, default=str)
+        self._write_operator_csvs(iteration=-1)
+        self.plotter.publish_progress(self.experiment, HV)
+        initial_stop = confirm_objective_stop(self.experiment.raw_repository, self.experiment.constraint_repository,
+                                              self.experiment.objectives_spec, getattr(self.config, 'feasible_tol', 0.0))
+        self.experiment.save_metadata(Path(self.config.run_output_dir))
+        for i in range(start_iter, start_iter if initial_stop else self.experiment.config.iterations):
             start = time.perf_counter()
             iter_col = np.full(self.experiment.input_repository.shape[0], i+1, dtype=int)
             
@@ -1597,14 +1663,10 @@ class BatchOptimiser(Optimiser):
             self.experiment.penalty_total_repository = np.hstack([prev_pen_tot, total_penalty_new])
 
 
-            # Append extra repositories (raw outputs + per-constraint info)
-            try:
-                if getattr(self.experiment, "raw_repository", None) is None or np.size(getattr(self.experiment, "raw_repository", np.empty((0,0)))) == 0:
-                    self.experiment.raw_repository = np.asarray(raw_new, dtype=float)
-                else:
-                    self.experiment.raw_repository = np.vstack([self.experiment.raw_repository, np.asarray(raw_new, dtype=float)])
-            except Exception:
-                pass
+            # Keep raw physical values aligned with the sampled inputs.
+            self.experiment.raw_repository = np.vstack([
+                self.experiment.raw_repository, np.asarray(raw_new, dtype=float)
+            ])
 
             elapsed = time.perf_counter() - start
             
@@ -1619,8 +1681,7 @@ class BatchOptimiser(Optimiser):
             output_labels = list([str(o["name"]) for o in self.experiment.objectives_spec])
             total_labels=list(np.concatenate([input_labels, output_labels]))
             pf_points.columns=total_labels
-            pf_points.to_csv('Current_pareto_front.csv')
-            self._write_operator_csvs(iteration=i, pf_idx=pf_idx)
+            pf_points.to_csv(_get_outputs_dir(self.config) / 'Current_pareto_front.csv')
             
             hv = Metrics.hypervolume(pf, self.experiment.reference_point)
             gd = Metrics.generational_distance(pf, self.experiment.best_pareto_front)
@@ -1643,11 +1704,8 @@ class BatchOptimiser(Optimiser):
             self.count = Count
             self.runtime_records = runtime_records
 
-            labels = [o["name"] for o in self.experiment.objectives_spec]
-            directions = [o["direction"] for o in self.experiment.objectives_spec]
-            self.plotter.plot_pareto_front_colourmap(Y_init=self.experiment.Y_init,Y=self.experiment.output_repository,pf_idx=pf_idx,objective_labels=labels,objective_directions=directions,save_name=self.experiment.config.save_name,CV=self.experiment.constraint_repository)
-            # self.plotter.plot_3obj_pareto_physical_axes(self.output_repository, pf_idx, labels, title=str(self.experiment.config.working_dir)+'/Outputs/3D_initial_PF')
-            self.plotter.plot_hypervolume_evolution(self.HV, self.evaluation_method,  str(_get_outputs_dir(self.config)) + "/", i, self.config.save_name)
+            self._write_operator_csvs(iteration=i, pf_idx=pf_idx)
+            self.plotter.publish_progress(self.experiment, HV)
 
             self.logger.info(f"Iter {i}: HV={hv:.3f}, X_new={len(X_new)} new points")
             try:
@@ -1656,7 +1714,12 @@ class BatchOptimiser(Optimiser):
                 pass
             self.save_checkpoint(i + 1, str(_get_benchmarks_dir(self.config) / f"{save_name}.pkl"))
 
-        
+            # Check the measured physical objectives, not GP predictions.
+            stop = confirm_objective_stop(raw_new, CV_new, self.experiment.objectives_spec,
+                                          getattr(self.config, 'feasible_tol', 0.0))
+            self.experiment.save_metadata(Path(self.config.run_output_dir))
+            if stop:
+                break
 
         labels = [o["name"] for o in self.experiment.objectives_spec]
         # X = self._as_2d(self.experiment.input_repository)
@@ -1694,7 +1757,7 @@ class BatchOptimiser(Optimiser):
         metrics_repo = []
         for j in range(len(HV)):
             metrics_repo.append({
-                "Iteration": int(it[len(it) - len(HV) + j].reshape(-1)[0]),
+                "Iteration": j + 1,
                 "Hypervolume": float(HV[j]),
                 "Generational_Distance": float(GD[j]),
                 "Diversity": float(Diversity[j]),
@@ -2267,8 +2330,203 @@ class EvaluatorFactory:
             raise ValueError(f"Unknown evaluation method: {method}")
 
 class MOBOPlotter:
-    def __init__(self):
-        pass
+    def __init__(self, viewer=False):
+        self.viewer = viewer
+        self.figures = {}
+        self.live_process = None
+
+    def _figure(self, key, figsize):
+        if key not in self.figures or (self.viewer and not plt.fignum_exists(self.figures[key].number)):
+            if self.viewer:
+                fig = plt.figure(num=key, figsize=figsize)
+            else:
+                from matplotlib.figure import Figure
+                from matplotlib.backends.backend_agg import FigureCanvasAgg
+                fig = Figure(figsize=figsize)
+                FigureCanvasAgg(fig)
+            self.figures[key] = fig
+        fig = self.figures[key]
+        fig.clear()
+        return fig
+
+    def start_live_view(self, config):
+        if not getattr(config, 'live_plots', False):
+            return
+        self.snapshot = Path(config.run_output_dir).resolve() / '_live_progress.npz'
+        self.live_log = self.snapshot.with_name('live_plot_viewer.log')
+        ready = self.snapshot.with_name('_live_view_ready')
+        ready.unlink(missing_ok=True)
+        # IDEs, notebooks and batch jobs can export Agg or an inline backend.
+        # Do not let that backend determine the independent desktop GUI.
+        env = os.environ.copy()
+        inherited = env.get('MPLBACKEND', '')
+        desktop_backends = ('tkagg', 'qtagg', 'qt5agg', 'gtk3agg', 'gtk4agg', 'wxagg', 'macosx')
+        if inherited.lower() in desktop_backends:
+            env.setdefault('MOBO_LIVE_BACKEND', inherited)
+        env['MPLBACKEND'] = 'Agg'  # viewer selects and tests its GUI explicitly
+        try:
+            with self.live_log.open('w') as log:
+                self.live_process = subprocess.Popen(
+                    [sys.executable, '-u', str(Path(__file__).resolve()),
+                     '--live-view', str(self.snapshot), json.dumps(list(config.objectives))],
+                    env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        except OSError as exc:
+            logging.warning('Could not launch live plot viewer: %s', exc)
+            return
+        # Wait briefly for the two real windows to be shown before initial sampling.
+        # If a desktop is unavailable, continue measuring and saving PNGs as before.
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if ready.exists():
+                print('Live plot windows opened.', flush=True)
+                return
+            if self.live_process.poll() is not None:
+                logging.warning('Live plot viewer exited before opening windows. See %s', self.live_log)
+                return
+            time.sleep(.1)
+        logging.warning('Live plot windows not yet confirmed. See %s', self.live_log)
+
+    def open_startup_figures(self, objective_names):
+        """Display the two main windows before the initial measurements arrive."""
+        labels = list(objective_names)
+        if len(labels) >= 2:
+            fig = self._figure('Pareto front', (6, 5))
+            ax = fig.subplots()
+            ax.set(xlabel=labels[0], ylabel=labels[1], title='Pareto front')
+            ax.text(.5, .5, 'Waiting for initial measurements...',
+                    transform=ax.transAxes, ha='center', va='center')
+            fig.tight_layout()
+            fig.canvas.draw_idle()
+        if labels:
+            fig = self._figure('Objective history', (9, max(3.2, 2.8*len(labels))))
+            axs = fig.subplots(len(labels), 1, squeeze=False, sharex=True)[:, 0]
+            for ax, label in zip(axs, labels):
+                ax.set_ylabel(label)
+                ax.grid(alpha=.3)
+                ax.text(.5, .5, 'Waiting for initial measurements...',
+                        transform=ax.transAxes, ha='center', va='center')
+            axs[-1].set_xlabel('Iteration (0 = initial design)')
+            fig.tight_layout()
+            fig.canvas.draw_idle()
+        # Explicitly map and raise startup windows, not just draw their canvases.
+        plt.show(block=False)
+        for fig in self.figures.values():
+            manager = fig.canvas.manager
+            manager.show()
+            window = getattr(manager, 'window', None)
+            if window is not None:
+                if hasattr(window, 'deiconify'):  # Tk
+                    window.deiconify()
+                    window.lift()
+                    window.update_idletasks()
+                elif hasattr(window, 'showNormal'):  # Qt
+                    window.showNormal()
+                    window.raise_()
+                    window.activateWindow()
+            fig.canvas.draw()
+            fig.canvas.flush_events()
+        plt.pause(.1)
+
+    def stop_live_view(self):
+        if self.live_process is not None and self.live_process.poll() is None:
+            self.live_process.terminate()
+            try:
+                self.live_process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.live_process.kill()
+                self.live_process.wait()
+
+    def publish_progress(self, experiment, hv):
+        # Use the actual measured values (before reference clipping or penalties).
+        X = np.asarray(experiment.input_repository, dtype=float)
+        Y = np.asarray(experiment.raw_repository, dtype=float)
+        cv = np.asarray(experiment.constraint_repository, dtype=float).reshape(-1)
+        iterations = np.asarray(experiment.iteration_repository, dtype=int) + 1
+        names = list(experiment.input_columns)
+        bounds = np.asarray(experiment.config.input_bounds, dtype=float)
+        correlation = (experiment.config.goal_function_kwargs or {}).get('correlation')
+        if correlation is not None:
+            dependent = correlation['k'] * X[:, names.index(correlation['master'])] + correlation['b']
+            X = np.column_stack([X, dependent])
+            names.append(correlation['dependent'])
+            bounds = np.vstack([bounds, correlation['dependent_bounds']])
+        directions = [spec['direction'] for spec in experiment.objectives_spec]
+        _, pf_idx = compute_pareto_front_constrained(experiment.output_repository, cv)
+        data = dict(X=X, Y=Y, cv=cv, iterations=iterations, names=np.asarray(names, dtype=str),
+                    bounds=bounds, objective_names=np.asarray(experiment.objective_names, dtype=str),
+                    directions=np.asarray(directions, dtype=str), pf_idx=pf_idx, hv=np.asarray(hv, dtype=float),
+                    feasible_tol=np.asarray(experiment.config.feasible_tol, dtype=float))
+        out = Path(experiment.config.run_output_dir)
+        # Atomic replacement: viewer never sees a partially written snapshot.
+        if getattr(experiment.config, 'live_plots', False):
+            temp = out / '_live_progress.tmp.npz'
+            np.savez(temp, **data)
+            os.replace(temp, out / '_live_progress.npz')
+        self.draw_progress(data, out)
+
+    def draw_progress(self, data, out=None):
+        X, Y, cv = data['X'], data['Y'], data['cv']
+        it, names, bounds = data['iterations'], data['names'], data['bounds']
+        labels, directions = data['objective_names'], data['directions']
+        # Existing Pareto plot expects minimisation coordinates.
+        signs = np.where(directions == 'max', -1., 1.)
+        Y_min = Y * signs
+        self.plot_pareto_front_colourmap(Y_min[it == 0], Y_min, data['pf_idx'], labels,
+                                          directions, '', CV=cv, output_dir=out)
+        self.plot_hypervolume_evolution(data['hv'], '', out, len(data['hv']), '')
+        groups = np.unique(it)
+        n_obj = Y.shape[1]
+        fig = self._figure('Objective history', (9, max(3.2, 2.8*n_obj)))
+        axs = fig.subplots(n_obj, 1, squeeze=False, sharex=True)[:, 0]
+        fig_x = self._figure('Input history', (11, 4.5))
+        xax = fig_x.subplots()
+        normalized = (X-bounds[:, 0]) / (bounds[:, 1]-bounds[:, 0])
+        feasible = np.isfinite(cv) & (cv <= float(data['feasible_tol']))
+        for j, ax in enumerate(axs):
+            # Current = best measured value of this objective within this iteration;
+            # best-so-far = best FEASIBLE measurement up to that iteration.
+            score = signs[j]*Y[:, j]
+            current = np.full(len(groups), np.nan)
+            best = current.copy()
+            for k, iteration in enumerate(groups):
+                rows = np.flatnonzero((it == iteration) & np.isfinite(score))
+                if rows.size:
+                    row = rows[np.argmin(score[rows])]
+                    current[k] = Y[row, j]
+                rows = np.flatnonzero((it <= iteration) & feasible & np.isfinite(score))
+                if rows.size:
+                    row = rows[np.argmin(score[rows])]
+                    best[k] = Y[row, j]
+            ax.plot(it, Y[:, j], '.', color='0.7', label='All measured samples')
+            ax.plot(groups, current, 'o-', label='Current iteration best')
+            ax.plot(groups, best, 's--', markersize=3, label='Best feasible so far')
+            ax.set_ylabel(labels[j]); ax.grid(alpha=.3); ax.legend(loc='best')
+        # Plot every evaluated setting, without selecting an objective-specific optimum.
+        # For batches, use markers only so points in one iteration are not joined arbitrarily.
+        order = np.argsort(it, kind='stable')
+        counts = np.array([np.count_nonzero(it == g) for g in groups])
+        for d, name in enumerate(names):
+            points, = xax.plot(it[order], normalized[order, d], 'o', markersize=3,
+                               label=f'{name} [{bounds[d,0]:.4g}, {bounds[d,1]:.4g}]')
+            # Break the line at iterations containing multiple candidates.
+            single_values = np.full(len(groups), np.nan)
+            for k, g in enumerate(groups):
+                if counts[k] == 1:
+                    single_values[k] = normalized[it == g, d][0]
+            xax.plot(groups, single_values, '-', color=points.get_color(), label='_nolegend_')
+        xax.set_title('Evaluated input settings')
+        xax.set_ylabel('Fraction of allowed range')
+        xax.set_ylim(-.05, 1.05); xax.set_yticks([0,.25,.5,.75,1]); xax.grid(alpha=.3)
+        xax.legend(loc='upper left', bbox_to_anchor=(1.01, 1), fontsize='small')
+        axs[-1].set_xlabel('Iteration (0 = initial design)')
+        xax.set_xlabel('Iteration (0 = initial design)')
+        for f, filename in ((fig, 'objective_history.png'), (fig_x, 'input_history.png')):
+            f.tight_layout()
+            if out is not None:
+                f.savefig(Path(out) / filename, dpi=150)
+            if self.viewer:
+                f.canvas.draw_idle()
+
 
     def _save_fig(self, filename: str, dpi=300):
         path = filename
@@ -2296,7 +2554,7 @@ class MOBOPlotter:
         plt.title(f"Acquisition at iteration {iteration}")
         plt.legend()
 
-        outdir = (getattr(self, "base_output_dir", None) or Path("Outputs")) / str(save_prefix)
+        outdir = _get_outputs_dir(getattr(self, "config", None)) / "acquisition"
         outdir.mkdir(parents=True, exist_ok=True)
         self._save_fig(str(outdir / f"acq_iter_{iteration:04d}.png"))
 
@@ -2395,13 +2653,13 @@ class MOBOPlotter:
         plt.savefig(str(Path(os.getcwd()) / f"{title}.png"))
         # plt.show()
 
-    def plot_pareto_front_colourmap(self, Y_init, Y, pf_idx, objective_labels, objective_directions, save_name, CV=None, ax=None, cmap="viridis"):
+    def plot_pareto_front_colourmap(self, Y_init, Y, pf_idx, objective_labels, objective_directions, save_name, CV=None, ax=None, cmap="viridis", output_dir=None):
         """
         Plot ALL sampled points in PHYSICAL space. This is for better operator interpretability
           - feasible: circles coloured by objective 3 (physical)
           - infeasible: x markers (gray)
           - Pareto front (feasible PF): highlighted with black edge
-        For 2 or 3 dims - if 3 dims, 3rd objective is colour. If 2 dims, colour is just second objective again. Otherwise will only see 3 dimensions of whatever inputted.
+        For two objectives, use a plain scatter plot. For three or more, colour by objective 3.
         """
     
         Y = np.asarray(Y, dtype=float)
@@ -2410,7 +2668,10 @@ class MOBOPlotter:
         CV = np.asarray(CV, dtype=float)
     
         if ax is None:
-            fig, ax = plt.subplots(num=0,figsize=(6, 5))
+            fig = self._figure("Pareto front", (6, 5))
+            ax = fig.subplots()
+        else:
+            fig = ax.figure
     
         # Convert to PHYSICAL values for plotting only (undo sign flip for "max")
         Y_plot = Y.copy()
@@ -2428,16 +2689,20 @@ class MOBOPlotter:
         if n_obj < 2:
             # nothing meaningful to scatter in 2D; just return
             return
-        color_dim = 2 if n_obj >= 3 else 1  # for 2 objectives color by objective 2
-        c = Y_plot[feasible, color_dim]
+        use_colour = n_obj >= 3
+        if use_colour:
+            from matplotlib.colors import Normalize
+            norm = Normalize(vmin=np.min(Y_plot[:, 2]), vmax=np.max(Y_plot[:, 2]))
+            sample_style = dict(c=Y_plot[feasible, 2], cmap=cmap, norm=norm)
+        else:
+            sample_style = dict(color="C0")
 
         
 
         # all feasible points
         sc = ax.scatter(
             Y_plot[feasible, 0], Y_plot[feasible, 1],
-            c=c,
-            cmap=cmap,
+            **sample_style,
             s=45,
             alpha=0.85,
             edgecolor="none",
@@ -2456,13 +2721,13 @@ class MOBOPlotter:
                 label="Infeasible samples",
             )
 
-        c = Y_plot[pf_idx, color_dim]
         # Pareto front points
         pf_idx = np.asarray(pf_idx, dtype=int)
+        pf_style = (dict(c=Y_plot[pf_idx, 2], cmap=cmap, norm=norm)
+                    if use_colour else dict(color="C1"))
         ax.scatter(
             Y_plot[pf_idx, 0], Y_plot[pf_idx, 1],
-            c=c,
-            cmap=cmap,
+            **pf_style,
             s=80,
             edgecolor="k",
             linewidths=1.0,
@@ -2470,30 +2735,33 @@ class MOBOPlotter:
         )
 
         # plot initial samples
-        sc = ax.scatter(
+        ax.scatter(
             Y_init_plot[init_feasible, 0], Y_init_plot[init_feasible, 1],
             color='r',
             marker='x',
             s=45,
             alpha=0.85,
-            edgecolor="none",
             label="Initial samples",
         )
     
-        ax.set_xlabel('Objective 1')
-        ax.set_ylabel('Objective 2')
-        cbar = plt.colorbar(sc, ax=ax)
-        cbar.set_label('Objective 3')
+        ax.set_xlabel(objective_labels[0])
+        ax.set_ylabel(objective_labels[1])
+        if use_colour:
+            cbar = ax.figure.colorbar(sc, ax=ax)
+            cbar.set_label(objective_labels[2])
     
         ax.set_title("Pareto front")
         ax.grid(True)
         ax.legend()
-        plt.tight_layout()
-    
-        plt.savefig(
-            str(Path(os.getcwd()) / "Outputs" / f"_{save_name}_current_sampled_points.png")
-        )
+        fig.tight_layout()
+        if not self.viewer:
+            target = Path(output_dir) if output_dir is not None else _get_outputs_dir(getattr(self, 'config', None))
+            target.mkdir(parents=True, exist_ok=True)
+            fig.savefig(target / (f"_{save_name}_current_sampled_points.png" if save_name else 'pareto_front.png'))
+        else:
+            fig.canvas.draw_idle()
         return ax
+
 
 
     def plot_gp_models_over_discrete_grid(
@@ -3069,18 +3337,18 @@ class MOBOPlotter:
         plt.close(fig)
 
     def plot_hypervolume_evolution(self, HV, eval_method, save_prefix, i, save_name):
-        plt.figure(num=1,figsize=(8, 6))
-        HV = np.array(HV).flatten()
-        plt.plot(range(len(HV)), HV, '-o', markersize=3, label="Hypervolume")
-        plt.xlabel("Iteration")
-        plt.ylabel("Hypervolume")
-        plt.title("Hypervolume Evolution")
-        plt.legend()
-        # plt.ylim(bottom=0)
-        filename = str(Path(os.getcwd()) / f"{save_prefix}_{save_name}_{eval_method}_HV_evolution.png")
-        plt.savefig(filename)
-        return 
-
+        fig = self._figure('Hypervolume', (8, 6))
+        ax = fig.subplots()
+        HV = np.asarray(HV).flatten()
+        ax.plot(np.arange(1, len(HV)+1), HV, '-o', markersize=3, label='Hypervolume')
+        ax.set(xlabel='Iteration', ylabel='Hypervolume', title='Hypervolume Evolution')
+        ax.legend(); ax.grid(alpha=.3); fig.tight_layout()
+        if save_prefix is not None and not self.viewer:
+            directory = Path(save_prefix)
+            directory.mkdir(parents=True, exist_ok=True)
+            fig.savefig(directory / 'hypervolume_evolution.png')
+        if self.viewer:
+            fig.canvas.draw_idle()
 
     def plot_runtime(self, runtime, save_prefix):
         plt.figure(figsize=(8,6))
@@ -3104,16 +3372,21 @@ class MOBOPlotter:
         # best_pf = np.atleast_2d(best_pf)
         init_pf = np.atleast_2d(init_pf)
 
-        plt.figure(figsize=(8, 6))
-        plt.scatter(init_pf[:, 0], init_pf[:, 1], label="Initial PF", color="orange")
-        plt.scatter(final_pf[:, 0], final_pf[:, 1], marker='x', label="Final PF", color="blue")
-        # plt.scatter(best_pf[:, 0], best_pf[:, 1], label="Best PF", color="red")
-        plt.xlabel('Objective 1')
-        plt.ylabel('Objective 2')
-        plt.title("PF Comparison")
-        plt.legend()
-        filename = str(Path(os.getcwd()) /f"{save_prefix}_{save_name}_{eval_method}_PF_comparison.png")
-        return self._save_fig(filename)
+        if init_pf.shape[1] < 2:
+            return
+        fig = self._figure("PF comparison", (8, 6))
+        ax = fig.subplots()
+        ax.scatter(init_pf[:, 0], init_pf[:, 1], label="Initial PF", color="orange")
+        ax.scatter(final_pf[:, 0], final_pf[:, 1], marker='x', label="Final PF", color="blue")
+        # ax.scatter(best_pf[:, 0], best_pf[:, 1], label="Best PF", color="red")
+        ax.set_xlabel('Objective 1')
+        ax.set_ylabel('Objective 2')
+        ax.set_title("PF Comparison")
+        ax.legend()
+        filename = str(Path(save_prefix) / "PF_comparison.png")
+        fig.tight_layout()
+        fig.savefig(filename, dpi=300)
+        return filename
 
     def plot_sample_evolution(self, O_train, Trunc_pf, no_of_meas, Iteration,
                               Labels, Output_indices, eval_method, save_prefix):
@@ -3283,3 +3556,65 @@ class Metrics:
             if any(np.all(y <= y_ref) and np.any(y < y_ref) for y in pf):
                 dominated += 1
         return dominated / len(pf_ref)
+
+
+def _live_view(snapshot, objective_names=()):
+    """Independent GUI event loop: no access to machine devices or optimiser state."""
+    snapshot = Path(snapshot)
+    # Select a real GUI backend even when the optimiser uses Agg or an inline backend.
+    # Creating a probe figure tests the actual display connection as well as imports.
+    requested = os.environ.get('MOBO_LIVE_BACKEND', '').strip()
+    candidates = [requested, 'TkAgg', 'QtAgg', 'Qt5Agg', 'GTK3Agg', 'GTK4Agg', 'WXAgg', 'MacOSX']
+    seen = set()
+    plt.close('all')
+    for backend in candidates:
+        if not backend or backend.lower() in seen:
+            continue
+        seen.add(backend.lower())
+        try:
+            plt.switch_backend(backend)
+            probe = plt.figure()
+            if getattr(probe.canvas, 'required_interactive_framework', None) is None:
+                raise RuntimeError('Not a desktop GUI backend')
+            plt.close(probe)
+            print(f'Live plot backend: {plt.get_backend()}', flush=True)
+            break
+        except Exception as exc:
+            plt.close('all')
+            print(f'Cannot use {backend}: {exc}', file=sys.stderr, flush=True)
+    else:
+        print('No usable desktop GUI. Run in a graphical desktop session (or use X11 forwarding). '
+              f'DISPLAY={os.environ.get("DISPLAY")!r}, WAYLAND_DISPLAY={os.environ.get("WAYLAND_DISPLAY")!r}. '
+              'PNG files will still be saved by the optimiser.', file=sys.stderr, flush=True)
+        return
+    plt.rcParams['figure.raise_window'] = True
+    plt.ion()
+    plotter = MOBOPlotter(viewer=True)
+    plotter.open_startup_figures(objective_names)
+    opened = bool(plt.get_fignums())
+    if opened:
+        snapshot.with_name('_live_view_ready').write_text(str(plt.get_backend()))
+        print('Startup plot windows shown.', flush=True)
+    last = None
+    while True:
+        try:
+            stamp = snapshot.stat().st_mtime_ns
+            if stamp != last:
+                with np.load(snapshot, allow_pickle=False) as archive:
+                    data = {key: archive[key] for key in archive.files}
+                plotter.draw_progress(data)
+                plt.show(block=False)
+                opened = bool(plt.get_fignums())
+                last = stamp
+        except FileNotFoundError:
+            pass
+        if opened and not plt.get_fignums():
+            return  # operator closed all live windows
+        if plt.get_fignums():
+            plt.pause(.1)
+        else:
+            time.sleep(.1)
+
+
+if __name__ == '__main__' and len(sys.argv) in (3, 4) and sys.argv[1] == '--live-view':
+    _live_view(sys.argv[2], json.loads(sys.argv[3]) if len(sys.argv) == 4 else ())
